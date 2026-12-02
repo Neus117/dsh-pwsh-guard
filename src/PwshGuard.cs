@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.IO;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -42,8 +43,7 @@ internal sealed class GuardSettings
 }
 
 internal static class Program
-{
-    internal const string Version = "1.0.0";
+{    internal const string Version = "1.0.1";
     private const string Tag = "[pwsh-guard]";
     private const int ExitNoPwsh = 4;
     private const int ExitInternal = 5;
@@ -111,6 +111,11 @@ internal static class Program
         ProcessStartInfo start = new ProcessStartInfo();
         start.FileName = real;
         start.UseShellExecute = false;
+        // Deliberately false. Measured on this machine: pwsh 7 (Store alias)
+        // allocates a headless conhost either way in DSH's console-less context,
+        // and CreateNoWindow=true silently loses the child's stdout/stderr
+        // because a headless console takes over the standard handles. Leave the
+        // default so output keeps flowing to DSH's pipes.
         start.CreateNoWindow = false;
 
         start.EnvironmentVariables["DSH_GUARD_LOG"] = ResolvePath(settings.LogPath);
@@ -126,15 +131,36 @@ internal static class Program
         }
         start.Arguments = arguments.ToString();
 
-        using (Process child = Process.Start(start))
+        // A timeout kills THIS process only. Put the real PowerShell in a job that
+        // dies with us, so a killed call never leaves the command running as an
+        // orphan holding its pipes (measured before this fix: 5 orphans, one of
+        // them a 5-minute media job whose tool result never arrived).
+        JobTree job = JobTree.Create();
+        try
         {
-            if (child == null)
+            using (Process child = Process.Start(start))
             {
-                Console.Error.WriteLine(Tag + " failed to start " + real);
-                return ExitNoPwsh;
+                if (child == null)
+                {
+                    Console.Error.WriteLine(Tag + " failed to start " + real);
+                    return ExitNoPwsh;
+                }
+                if (job != null && !job.Attach(child))
+                {
+                    Console.Error.WriteLine(Tag + " WARNING: could not attach the command to the kill-with-guard job; a timeout may leave it running");
+                }
+                child.WaitForExit();
+                int exitCode = child.ExitCode;
+                // Normal completion: disarm, so a deliberately detached background
+                // process started by the command is not killed on our exit.
+                if (job != null) job.Dispose(disarm: true);
+                job = null;
+                return exitCode;
             }
-            child.WaitForExit();
-            return child.ExitCode;
+        }
+        finally
+        {
+            if (job != null) job.Dispose(disarm: false);
         }
     }
 
@@ -311,11 +337,143 @@ internal static class Program
         Console.WriteLine("extraRoots     = " + (settings.ExtraRoots.Count == 0 ? "(none)" : string.Join("; ", settings.ExtraRoots.ToArray())));
         Console.WriteLine("protected roots evaluated inside the session:");
         Console.WriteLine("  %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, %DSH_HOME%, <session cwd>, drive roots");
+        Console.WriteLine("kill with guard = job object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)");
+        Console.WriteLine("child window    = inherited console (headless conhost, not a visible window)");
         Console.WriteLine("pwshCandidates:");
         foreach (string candidate in settings.PwshCandidates)
         {
             Console.WriteLine("  - " + candidate + (File.Exists(candidate) ? "  [found]" : "  [missing]"));
         }
         return 0;
+    }
+}
+
+/// <summary>
+/// A Windows job object that kills every process inside it when the last handle
+/// closes — that is, when this guard process dies, including when DSH kills it
+/// on a timeout. Disarm before a normal exit so a command that deliberately
+/// detaches a background process keeps it alive.
+/// </summary>
+internal sealed class JobTree : IDisposable
+{
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateJobObject(IntPtr securityAttributes, string name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint infoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimitInformation
+    {
+        public BasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    private IntPtr handle;
+
+    private JobTree(IntPtr handle)
+    {
+        this.handle = handle;
+    }
+
+    internal static JobTree Create()
+    {
+        IntPtr raw = CreateJobObject(IntPtr.Zero, null);
+        if (raw == IntPtr.Zero) return null;
+
+        ExtendedLimitInformation info = new ExtendedLimitInformation();
+        info.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+
+        int size = Marshal.SizeOf(typeof(ExtendedLimitInformation));
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(info, buffer, false);
+            if (!SetInformationJobObject(raw, JobObjectExtendedLimitInformation, buffer, (uint)size))
+            {
+                CloseHandle(raw);
+                return null;
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+        return new JobTree(raw);
+    }
+
+    internal bool Attach(Process child)
+    {
+        if (handle == IntPtr.Zero || child == null) return false;
+        try { return AssignProcessToJobObject(handle, child.Handle); }
+        catch { return false; }
+    }
+
+    public void Dispose()
+    {
+        Dispose(disarm: false);
+    }
+
+    internal void Dispose(bool disarm)
+    {
+        if (handle == IntPtr.Zero) return;
+        if (disarm) SetLimitFlags(0);
+        CloseHandle(handle);
+        handle = IntPtr.Zero;
+    }
+
+    private void SetLimitFlags(uint flags)
+    {
+        ExtendedLimitInformation info = new ExtendedLimitInformation();
+        info.BasicLimitInformation.LimitFlags = flags;
+        int size = Marshal.SizeOf(typeof(ExtendedLimitInformation));
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(info, buffer, false);
+            SetInformationJobObject(handle, JobObjectExtendedLimitInformation, buffer, (uint)size);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
     }
 }

@@ -52,6 +52,7 @@ shim 里的 Remove-Item 替身（rm/del/erase/rd/rmdir/ri 都是它的别名）
 - **脚本里藏不住**：同一会话内 `.ps1` 里的 `Remove-Item` 一样受管。
 - **放行不需要标记**：点名的删除直接过，不打扰正常工作。
 - **审计按目标记**：`logs\guard.jsonl` 记录解析后的路径和决定，不是命令原文。
+- **超时不留孤儿**：真 PowerShell 被放进 Job Object（`KILL_ON_JOB_CLOSE`）；DSH 超时杀掉的只是守卫，守卫一死命令树一起结束，不会出现"结果永远不来、进程还在跑"。
 - **只影响 DSH**：系统 `pwsh.exe` / `powershell.exe`、PATH、PowerShell profile 一律不动。
 - **fail-closed**：exe / shim / 配置任一损坏时，pwsh 命令整体失败并说明原因，不会静默裸奔。
 
@@ -59,8 +60,9 @@ shim 里的 Remove-Item 替身（rm/del/erase/rd/rmdir/ri 都是它的别名）
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-guard.ps1     # 12 条行为矩阵
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dist\pwsh-guard-1.0.0.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-guard.ps1       # 12 条行为矩阵
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-kill-tree.ps1   # 超时不留孤儿
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dist\pwsh-guard-1.0.1.exe
 ```
 
 `install.ps1` 自带 preflight（放行/拒绝各验一次）、改前备份 `cordis.patch.yml`。换 exe 即时生效，无需重启 DSH；用 `scripts\uninstall.ps1` 摘除 `pwshPath`（需重启 DSH 才彻底关闭）。
@@ -70,7 +72,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dis
 1. 只管 PowerShell 的 `Remove-Item` 及其别名；`cmd /c del`、`node -e`、`[IO.File]::Delete()`、`Move-Item` 看不到。
 2. `Remove-Item *` 一律拒绝——清理目录请点名路径。
 3. 注入让 PowerShell 报错行号偏移约 1 行。
-4. 不替代备份：它压的是手滑，数据层兜底仍是快照轮转。
+4. 每条命令多一层包装，实测多 2~3 秒启动开销（pwsh 7 本身在负载下就要 1~4 秒）。
+5. 不替代备份：它压的是手滑，数据层兜底仍是快照轮转。
 
 ## 文件
 
@@ -78,6 +81,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dis
 src\PwshGuard.cs      入口 exe：注入 shim、转发 argv（无策略）
 guard.shim.ps1        判定层：Remove-Item 替身、解析目标、三条判据、日志
 guard.config.json     受保护根追加、maxTargets、denyWildcard、日志路径、pwsh 候选
-scripts\              build / test-guard / install / uninstall
+scripts\              build / test-guard / test-kill-tree / install / uninstall
 dist\                 本机构建产物（git 忽略）
 ```

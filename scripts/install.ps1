@@ -109,3 +109,4 @@ Write-Output '  2) ask DSH: Remove-Item -LiteralPath $env:USERPROFILE -Recurse -
 Write-Output '  3) read   : dist\logs\guard.jsonl                             -> both decisions must be logged'
 Write-Output ''
 Write-Output "Rollback  : copy '$backup' over '$patch'"
+exit 0
