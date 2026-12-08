@@ -43,7 +43,8 @@ internal sealed class GuardSettings
 }
 
 internal static class Program
-{    internal const string Version = "1.0.1";
+{
+    internal const string Version = "1.0.2";
     private const string Tag = "[pwsh-guard]";
     private const int ExitNoPwsh = 4;
     private const int ExitInternal = 5;
@@ -52,6 +53,11 @@ internal static class Program
     {
         try
         {
+            // Our own diagnostics must survive a pipe: DSH decodes stderr as UTF-8.
+            // (.NET Framework would otherwise write the console/OEM code page and
+            // every non-ASCII exception message arrived as mojibake.)
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+
             GuardSettings settings = LoadSettings();
 
             if (args.Length >= 1 && (args[0] == "--guard-info" || args[0] == "--guard-selftest"))
@@ -74,21 +80,29 @@ internal static class Program
                 return ExitNoPwsh;
             }
 
-            string[] forwarded = InjectShim(args, shim);
+            string[] forwarded = InjectShim(args, shim, settings);
             return Run(real, forwarded, settings);
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine(Tag + " internal error: " + ex.Message);
+            Console.Error.WriteLine(Tag + " internal error (" + ex.GetType().Name + "): " + ex.Message);
             return ExitInternal;
         }
     }
 
     /// <summary>
-    /// Prefix the -Command payload with a dot-source of the shim. Everything else
-    /// (including a command without -Command) is forwarded untouched.
+    /// <summary>
+    /// Prefix the -Command payload with the guard settings and a dot-source of
+    /// the shim. Everything else (including a command without -Command) is
+    /// forwarded untouched.
+    ///
+    /// The settings travel as `$env:` assignments inside the script text on
+    /// purpose: touching ProcessStartInfo.EnvironmentVariables in .NET Framework
+    /// throws "Item has already been added" when the parent environment contains
+    /// names that differ only by case (measured 2026-12-08: both NO_PROXY and
+    /// no_proxy, which made every guarded command fail with exit code 5).
     /// </summary>
-    internal static string[] InjectShim(string[] args, string shim)
+    internal static string[] InjectShim(string[] args, string shim, GuardSettings settings)
     {
         for (int i = 0; i < args.Length; i++)
         {
@@ -99,11 +113,27 @@ internal static class Program
                 string[] copy = new string[args.Length];
                 Array.Copy(args, copy, args.Length);
                 string quotedPath = shim.Replace("'", "''");
-                copy[i + 1] = ". '" + quotedPath + "'; " + args[i + 1];
+                copy[i + 1] = Prelude(settings) + ". '" + quotedPath + "'; " + args[i + 1];
                 return copy;
             }
         }
         return args;
+    }
+
+    private static string Prelude(GuardSettings settings)
+    {
+        StringBuilder sb = new StringBuilder(256);
+        sb.Append("$env:DSH_GUARD_LOG='").Append(Single(ResolvePath(settings.LogPath))).Append("'; ");
+        sb.Append("$env:DSH_GUARD_MAX_TARGETS='").Append(settings.MaxTargets).Append("'; ");
+        sb.Append("$env:DSH_GUARD_DENY_WILDCARD='").Append(settings.DenyWildcard ? "1" : "0").Append("'; ");
+        sb.Append("$env:DSH_GUARD_EXTRA_ROOTS='").Append(Single(string.Join(";", settings.ExtraRoots.ToArray()))).Append("'; ");
+        return sb.ToString();
+    }
+
+    /// <summary>Escape a value for a single-quoted PowerShell literal.</summary>
+    private static string Single(string value)
+    {
+        return value == null ? string.Empty : value.Replace("'", "''");
     }
 
     private static int Run(string real, string[] args, GuardSettings settings)
@@ -117,11 +147,6 @@ internal static class Program
         // because a headless console takes over the standard handles. Leave the
         // default so output keeps flowing to DSH's pipes.
         start.CreateNoWindow = false;
-
-        start.EnvironmentVariables["DSH_GUARD_LOG"] = ResolvePath(settings.LogPath);
-        start.EnvironmentVariables["DSH_GUARD_MAX_TARGETS"] = settings.MaxTargets.ToString();
-        start.EnvironmentVariables["DSH_GUARD_DENY_WILDCARD"] = settings.DenyWildcard ? "1" : "0";
-        start.EnvironmentVariables["DSH_GUARD_EXTRA_ROOTS"] = string.Join(";", settings.ExtraRoots.ToArray());
 
         StringBuilder arguments = new StringBuilder();
         foreach (string arg in args)

@@ -23,6 +23,8 @@ shim 里的 Remove-Item 替身（rm/del/erase/rd/rmdir/ri 都是它的别名）
 
 判定发生在**会话内**，所以 `$home`、`.`、`*`、`Get-ChildItem x | Remove-Item`、以及藏进 `.ps1` 的删除，全都以真实路径的形式被看到。
 
+> 配置值（日志路径、`maxTargets` 等）不走进程环境变量，而是拼在 `-Command` 文本最前面（`$env:DSH_GUARD_LOG='…'; …`）。原因：.NET Framework 的 `ProcessStartInfo.EnvironmentVariables` 在父进程环境里存在仅大小写不同的同名变量时会抛 `Item has already been added`（2026-12-08 实测：`NO_PROXY` 与 `no_proxy` 并存，导致每条命令都以退出码 5 失败）。
+
 ## 三条判据（只判目标，不判命令）
 
 | # | 判据 | 拒绝时的说法 |
@@ -62,7 +64,7 @@ shim 里的 Remove-Item 替身（rm/del/erase/rd/rmdir/ri 都是它的别名）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-guard.ps1       # 12 条行为矩阵
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-kill-tree.ps1   # 超时不留孤儿
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dist\pwsh-guard-1.0.1.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Exe dist\pwsh-guard-1.0.2.exe
 ```
 
 `install.ps1` 自带 preflight（放行/拒绝各验一次）、改前备份 `cordis.patch.yml`。换 exe 即时生效，无需重启 DSH；用 `scripts\uninstall.ps1` 摘除 `pwshPath`（需重启 DSH 才彻底关闭）。

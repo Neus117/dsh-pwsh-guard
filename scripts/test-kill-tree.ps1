@@ -10,7 +10,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\pwsh-guard-1.0.1.exe')
+    [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\pwsh-guard-1.0.2.exe')
 )
 
 $ErrorActionPreference = 'Stop'

@@ -5,6 +5,11 @@
     Every case runs the guard exe exactly the way DSH runs it:
         <exe> -NoLogo -NoProfile -NonInteractive -Command <command>
 
+    This also covers the 2026-12-08 regression: the harness environment carries
+    both NO_PROXY and no_proxy, so a guard that builds
+    ProcessStartInfo.EnvironmentVariables fails every case with exit code 5.
+    If the whole matrix reports exit 5, that class of bug is back.
+
     Expected outcomes:
       allow  -> exit 0, the delete happened
       refuse -> exit 86, nothing deleted, the refusal names the target and says
@@ -12,7 +17,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\pwsh-guard-1.0.0.exe')
+    [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\pwsh-guard-1.0.2.exe')
 )
 
 $ErrorActionPreference = 'Stop'
